@@ -24,11 +24,13 @@ mod clean;
 mod copy;
 mod link;
 mod names;
+mod progress;
 mod scan;
 mod stats;
 mod store;
 mod walk;
 
+pub use progress::Progress;
 pub use stats::Stats;
 pub use store::{
     CONFIG_FILE_NAME, SavedLink, SavedSync, confirm, dedup_formats, link_config_path, load_link,
@@ -264,11 +266,14 @@ pub enum SyncSelection {
 /// preserves each source mtime on the destination, and — unless
 /// `no_delete` is set — removes everything the selected view does not want,
 /// so the destination becomes an exact mirror of it.
+///
+/// Each phase is reported through `progress` (a no-op when it is disabled).
 pub fn run_sync(
     cfg: &Config,
     target: &Path,
     selection: &SyncSelection,
     no_delete: bool,
+    progress: &Progress,
 ) -> Result<Stats> {
     let mut stats = Stats::default();
 
@@ -296,11 +301,18 @@ pub fn run_sync(
             }
         }
     }
+    let scan_bar = progress.phase("scanning source tree");
     let scan = scan::scan(&cfg.source, &excluded, &format_index)?;
     stats.regular_files = scan.regular_files;
     stats.managed_files = scan.files.len();
     stats.tracks = scan.tracks.len();
     stats.errors.extend(scan.errors);
+    if let Some(bar) = scan_bar {
+        bar.finish_with_message(format!(
+            "scanned {} regular files ({} managed, {} tracks)",
+            stats.regular_files, stats.managed_files, stats.tracks
+        ));
+    }
 
     // 2. Compute the desired copies: (source, destination, size, mtime).
     let mut pairs: Vec<(PathBuf, PathBuf, u64, SystemTime)> = Vec::new();
@@ -331,10 +343,30 @@ pub fn run_sync(
     }
 
     // 4. Copy every desired file that is missing or stale (in parallel).
+    //    Both totals are known from the scan, so the copy phase gets a
+    //    determinate bar: position is bytes (driving %, speed, ETA), and
+    //    the file count rides in the bar's message.
+    let total_bytes: u64 = pairs.iter().map(|p| p.2).sum();
+    let total_files = pairs.len();
+    let copy_bar = progress.copy_phase(total_bytes, total_files);
+    // Workers finish out of order, so the file count is incremented and
+    // announced under one lock: a worker's message is written while the
+    // count is still held, so the displayed count can only ever move
+    // forward and never flaps backwards.
+    let files_counted = std::sync::Arc::new(std::sync::Mutex::new(0usize));
     let copy_results: Vec<Result<copy::CopyAction>> = pairs
         .par_iter()
         .map(|(src, dest, size, mtime)| {
-            copy::ensure_copied(src, dest, *size, *mtime, cfg.dry_run, cfg.verbose)
+            let result = copy::ensure_copied(src, dest, *size, *mtime, cfg.dry_run, cfg.verbose);
+            // A failed file still counts as processed, so advance the bar
+            // either way.
+            if let Some(bar) = &copy_bar {
+                bar.inc(*size);
+                let mut done = files_counted.lock().unwrap();
+                *done += 1;
+                bar.set_message(format!("{done}/{total_files} files"));
+            }
+            result
         })
         .collect();
     for result in copy_results {
@@ -344,10 +376,17 @@ pub fn run_sync(
             Err(err) => stats.errors.push(format!("{err:#}")),
         }
     }
+    if let Some(bar) = copy_bar {
+        bar.finish_with_message(format!(
+            "{} copied, {} up to date",
+            stats.files_copied, stats.files_up_to_date
+        ));
+    }
 
     // 5. Unless --no-delete, remove everything the desired state does not
     //    want, so the destination mirrors the selected view exactly.
     if !no_delete {
+        let clean_bar = progress.phase("removing stale files");
         let mut keep: HashSet<PathBuf> = pairs.iter().map(|(_, d, _, _)| d.clone()).collect();
         if let Some(config_path) = &cfg.config_path
             && config_path.starts_with(target)
@@ -357,11 +396,23 @@ pub fn run_sync(
         let (removed, dirs) = clean::reconcile_tree(target, &keep, cfg.dry_run, cfg.verbose)?;
         stats.files_removed += removed.len();
         stats.dirs_removed += dirs;
+        if let Some(bar) = clean_bar {
+            bar.finish_with_message(format!(
+                "removed {} files, {} empty directories",
+                removed.len(),
+                dirs
+            ));
+        }
     } else {
         // --no-delete keeps files the view no longer contains, but the
         // in-progress copies of a crashed run are our litter, not user
         // data: remove them.
-        stats.files_removed += copy::remove_stale_temps(target, cfg.dry_run, cfg.verbose)?;
+        let clean_bar = progress.phase("removing temp files");
+        let removed = copy::remove_stale_temps(target, cfg.dry_run, cfg.verbose)?;
+        stats.files_removed += removed;
+        if let Some(bar) = clean_bar {
+            bar.finish_with_message(format!("removed {} temp files", removed));
+        }
     }
 
     Ok(stats)

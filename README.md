@@ -183,7 +183,15 @@ sync options:
       --best              sync the best-quality file per track
       --no-delete[=BOOL]  keep files that are no longer selected (no mirroring)
                           [bare flag = true; use --no-delete=false to force mirroring]
+      --no-progress       disable the phase progress display on stderr
 ```
+
+When stderr is a terminal, `sync` reports its phases on stderr: indeterminate
+phases (linking, scanning, removing) show a spinner, and the copy phase shows
+a determinate bar with percentage, file count, bytes transferred, speed and
+ETA (its totals are known from the scan). The display is disabled by `-v`
+(verbose lines are their own progress), by `--dry-run`, and by
+`--no-progress`.
 
 On `sync`, `-i`/`-m` do not merely exclude trees from the source scan;
 together with `-f`, or on their own, they make `sync` perform the
@@ -287,9 +295,10 @@ slow mount:
 cargo test
 ```
 
-- 42 unit tests for the walker, scanner, linker, copier, name parsing,
-  tree reconciliation, and the `.musman.toml` config store.
-- 52 end-to-end tests (`tests/integration.rs`) that run the compiled
+- 46 unit tests for the walker, scanner, linker, copier, name parsing,
+  tree reconciliation, the `.musman.toml` config store, and the progress
+  reporter.
+- 53 end-to-end tests (`tests/integration.rs`) that run the compiled
   binary against real trees shaped like real libraries
   (`artist/album/song.ext`, albums of 1–15 songs) and assert exact file
   sets, directory structure, hard-link inode identity, exit codes and

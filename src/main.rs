@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -110,6 +111,11 @@ struct SyncArgs {
     /// Pass `--no-delete=false` to override a saved `no_delete = true`.
     #[arg(long = "no-delete", num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     no_delete: Option<bool>,
+
+    /// Disable the phase progress display on stderr (enabled by default on
+    /// a terminal; also disabled by -v and --dry-run).
+    #[arg(long = "no-progress")]
+    no_progress: bool,
 }
 
 fn main() -> ExitCode {
@@ -122,6 +128,7 @@ fn main() -> ExitCode {
             sync.only.as_deref(),
             sync.best,
             sync.no_delete,
+            sync.no_progress,
         ),
     }
 }
@@ -468,6 +475,7 @@ fn handle_sync(
     only: Option<&str>,
     best: bool,
     cli_no_delete: Option<bool>,
+    no_progress: bool,
 ) -> ExitCode {
     let source = match resolve_source(&common.source) {
         Ok(source) => source,
@@ -601,6 +609,14 @@ fn handle_sync(
         println!("would link and sync");
     }
 
+    // Phase progress on stderr: a terminal run that is neither verbose nor
+    // a dry run (verbose lines are their own progress). Cleared before the
+    // summary is printed; dropped at the end of the function as a backstop
+    // for early returns.
+    let progress = musman::Progress::new(
+        !common.dry_run && !common.verbose && !no_progress && std::io::stderr().is_terminal(),
+    );
+
     let mut link_stats = None;
     if link_provided {
         let link_plan = match plan_link_config(common, &source, saved_link.as_ref(), &resolved) {
@@ -616,6 +632,7 @@ fn handle_sync(
             None => return ExitCode::from(2),
         };
 
+        let link_bar = progress.phase("linking");
         let stats = match musman::run(&link_config) {
             Ok(stats) => stats,
             Err(err) => {
@@ -623,8 +640,16 @@ fn handle_sync(
                 return ExitCode::from(1);
             }
         };
+        if let Some(bar) = link_bar {
+            bar.finish_with_message(if stats.had_errors() {
+                "link errors"
+            } else {
+                "linked"
+            });
+        }
 
         if stats.had_errors() {
+            progress.clear();
             return execute(Ok(stats));
         }
 
@@ -663,13 +688,16 @@ fn handle_sync(
         None => return ExitCode::from(2),
     };
 
-    let stats = match musman::run_sync(&sync_config, &target, &selection, no_delete) {
+    let stats = match musman::run_sync(&sync_config, &target, &selection, no_delete, &progress) {
         Ok(stats) => stats,
         Err(err) => {
             eprintln!("musman: {err:#}");
             return ExitCode::from(1);
         }
     };
+    // No phase is drawn from here on: clear the lines now so the summary
+    // and config prompts print on clean lines.
+    progress.clear();
 
     if stats.had_errors() {
         if let Some(mut total) = link_stats.take() {

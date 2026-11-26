@@ -1230,6 +1230,26 @@ fn sync_best_copies_one_file_per_track() {
 }
 
 #[test]
+fn sync_progress_is_hidden_without_a_tty() {
+    let sb = make_sync_sandbox();
+    // stderr is a pipe here, so the progress display must stay hidden:
+    // no escape sequences, no carriage returns, no phase labels.
+    let (_, err) = sb.sync(&["--best"], &["--no-progress"]);
+
+    assert!(
+        !err.contains('\u{1b}'),
+        "escape sequence leaked to stderr: {err:?}"
+    );
+    assert!(!err.contains('\r'), "carriage return leaked to stderr: {err:?}");
+    for label in ["scanning", "linking", "copying", "removing"] {
+        assert!(
+            !err.contains(label),
+            "phase label {label:?} leaked to stderr: {err:?}"
+        );
+    }
+}
+
+#[test]
 fn sync_second_run_is_idempotent() {
     let sb = make_sync_sandbox();
     sb.sync(&["--only", "flac"], &[]);
