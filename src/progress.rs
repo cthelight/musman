@@ -40,7 +40,10 @@ impl Progress {
         } else {
             ProgressDrawTarget::hidden()
         });
-        Self { mp, active: enabled }
+        Self {
+            mp,
+            active: enabled,
+        }
     }
 
     /// True when phases are actually drawn.
@@ -77,9 +80,7 @@ impl Progress {
             return None;
         }
         let bar = ProgressBar::new(total_bytes);
-        bar.set_style(
-            ProgressStyle::with_template(COPY_TEMPLATE).expect("copy template is valid"),
-        );
+        bar.set_style(ProgressStyle::with_template(COPY_TEMPLATE).expect("copy template is valid"));
         bar.set_message(format!("0/{total_files} files"));
         Some(self.mp.add(bar))
     }

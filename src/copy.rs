@@ -14,10 +14,17 @@
 //! leaves only the temp file behind; mirror-mode reconciliation removes it
 //! (it is not part of the desired state), and `--no-delete` runs remove it
 //! via [`remove_stale_temps`].
+//!
+//! The copy itself is tuned for slow single-lane targets such as cheap USB
+//! flash: the temp file is pre-allocated to the source size up front (on
+//! FAT/exFAT that reserves the whole cluster chain in one metadata update
+//! instead of one per allocation, and keeps the file contiguous on a fresh
+//! device), and the data streams in 1 MiB chunks rather than `io::copy`'s
+//! 8 KiB, so the device sees few large sequential requests.
 
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -36,6 +43,12 @@ pub const MTIME_TOLERANCE: Duration = Duration::from_secs(2);
 
 /// Suffix appended to a destination's name for its in-progress copy.
 const TEMP_SUFFIX: &str = ".musman-tmp";
+
+/// Chunk size for the data copy. 1 MiB keeps the write stream in large,
+/// sequential requests (what a single flash device wants) and cuts the
+/// syscall count per file by two orders of magnitude versus the 8 KiB
+/// `io::copy` default.
+const COPY_CHUNK_SIZE: usize = 1 << 20;
 
 /// The outcome of ensuring one copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +98,7 @@ pub fn ensure_copied(
         );
     }
     if !dry_run {
-        do_copy(src, dest, mtime)?;
+        do_copy(src, dest, size, mtime)?;
     }
     Ok(CopyAction::Copied)
 }
@@ -109,18 +122,18 @@ fn mtime_within(meta: &fs::Metadata, mtime: SystemTime) -> bool {
 /// already exists, tolerant of `EEXIST`) is called and the copy is retried:
 /// if the parent now exists the retry succeeds, otherwise the error is the
 /// source having vanished, which stays meaningful.
-fn do_copy(src: &Path, dest: &Path, mtime: SystemTime) -> Result<()> {
+fn do_copy(src: &Path, dest: &Path, size: u64, mtime: SystemTime) -> Result<()> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
     let temp = temp_path(dest);
 
-    match write_and_move(src, &temp, dest, mtime) {
+    match write_and_move(src, &temp, dest, size, mtime) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if let Some(parent) = parent {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("create directory {}", parent.display()))?;
             }
-            write_and_move(src, &temp, dest, mtime).with_context(|| copy_context(src, dest))
+            write_and_move(src, &temp, dest, size, mtime).with_context(|| copy_context(src, dest))
         }
         Err(err) => Err(err).with_context(|| copy_context(src, dest)),
     }
@@ -131,9 +144,15 @@ fn do_copy(src: &Path, dest: &Path, mtime: SystemTime) -> Result<()> {
 ///
 /// Returns the raw I/O error so the caller can retry when a `NotFound` is
 /// caused by a missing parent directory rather than a vanished source.
-fn write_and_move(src: &Path, temp: &Path, dest: &Path, mtime: SystemTime) -> io::Result<()> {
+fn write_and_move(
+    src: &Path,
+    temp: &Path,
+    dest: &Path,
+    size: u64,
+    mtime: SystemTime,
+) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
-        write_temp(src, temp, mtime)?;
+        write_temp(src, temp, size, mtime)?;
         fs::rename(temp, dest)
     })();
     if result.is_err() {
@@ -142,11 +161,24 @@ fn write_and_move(src: &Path, temp: &Path, dest: &Path, mtime: SystemTime) -> io
     result
 }
 
-/// Stream `src` into `temp`, then set `temp`'s mtime to the source's.
-fn write_temp(src: &Path, temp: &Path, mtime: SystemTime) -> io::Result<()> {
+/// Stream `src` into `temp` (pre-allocated to `size` bytes), then set
+/// `temp`'s mtime to the source's.
+fn write_temp(src: &Path, temp: &Path, size: u64, mtime: SystemTime) -> io::Result<()> {
     let mut out = File::create(temp)?;
+    // Pre-allocate the full size before any data lands: on FAT/exFAT this
+    // reserves the file's whole cluster chain in one metadata update
+    // instead of one per allocation as the file grows, and on a fresh
+    // device it keeps the file contiguous (less wear, faster reads back).
+    out.set_len(size)?;
     let mut input = File::open(src)?;
-    io::copy(&mut input, &mut out)?;
+    let mut chunk = vec![0u8; COPY_CHUNK_SIZE];
+    loop {
+        let read = input.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        out.write_all(&chunk[..read])?;
+    }
     out.flush()?;
     // Preserve the source mtime so the next run's (size, mtime) comparison
     // sees this file as up to date.
@@ -243,6 +275,23 @@ mod tests {
         assert_eq!(action, CopyAction::Copied);
         assert_eq!(fs::read(&dest).unwrap(), b"data");
         assert!(mtime_within(&fs::metadata(&dest).unwrap(), id.mtime));
+    }
+
+    #[test]
+    fn copies_a_multichunk_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("out/dest.bin");
+        // Larger than one copy chunk so the buffered path is exercised.
+        let data: Vec<u8> = (0..(3 * COPY_CHUNK_SIZE + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&src, &data).unwrap();
+        let id = FileId::stat(&src).unwrap();
+
+        let action = ensure_copied(&src, &dest, id.size, id.mtime, false, false).unwrap();
+        assert_eq!(action, CopyAction::Copied);
+        assert_eq!(fs::read(&dest).unwrap(), data);
     }
 
     #[test]

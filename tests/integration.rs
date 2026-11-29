@@ -1230,6 +1230,46 @@ fn sync_best_copies_one_file_per_track() {
 }
 
 #[test]
+fn sync_jobs_one_copies_correctly() {
+    let sb = make_sync_sandbox();
+    sb.sync(&["--only", "flac"], &["--jobs", "1"]);
+
+    let expected = sync_expected(&sb.src, &sb.exclude(), Some("flac"));
+    assert_sync_matches(&sb.target, &expected);
+}
+
+#[test]
+fn sync_flush_copies_correctly() {
+    let sb = make_sync_sandbox();
+    sb.sync(&["--best"], &["--flush"]);
+
+    let expected = sync_expected(&sb.src, &sb.exclude(), None);
+    assert_sync_matches(&sb.target, &expected);
+}
+
+#[test]
+fn sync_jobs_zero_is_a_usage_error() {
+    let sb = make_sync_sandbox();
+    let mut args: Vec<String> = vec!["sync".into(), "-t".into(), sb.target.display().to_string()];
+    extend_common(
+        &mut args,
+        &sb.src,
+        &sb.formats,
+        &sb.max_qual,
+        &["--only", "flac"],
+    );
+    args.extend(["--jobs".into(), "0".into()]);
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+
+    let (code, _out, err) = run(&args);
+    assert_eq!(code, 2, "--jobs 0 must be a usage error: {err}");
+    assert!(
+        err.contains("--jobs"),
+        "the error must name the flag: {err}"
+    );
+}
+
+#[test]
 fn sync_progress_is_hidden_without_a_tty() {
     let sb = make_sync_sandbox();
     // stderr is a pipe here, so the progress display must stay hidden:
@@ -1240,7 +1280,10 @@ fn sync_progress_is_hidden_without_a_tty() {
         !err.contains('\u{1b}'),
         "escape sequence leaked to stderr: {err:?}"
     );
-    assert!(!err.contains('\r'), "carriage return leaked to stderr: {err:?}");
+    assert!(
+        !err.contains('\r'),
+        "carriage return leaked to stderr: {err:?}"
+    );
     for label in ["scanning", "linking", "copying", "removing"] {
         assert!(
             !err.contains(label),
@@ -1396,6 +1439,20 @@ fn sync_dry_run_writes_nothing() {
     let sb = make_sync_sandbox();
 
     let (out, _) = sb.sync(&["--only", "flac"], &["--dry-run", "-v"]);
+    assert!(
+        out.lines().any(|l| l.starts_with("would copy")),
+        "dry run must plan the copies: {out}"
+    );
+    assert!(!sb.target.exists(), "dry run must not create the target");
+}
+
+#[test]
+fn sync_dry_run_with_flush_writes_nothing() {
+    let sb = make_sync_sandbox();
+
+    // A dry run never creates the target, so the flush must be skipped
+    // rather than failing on the missing directory.
+    let (out, _) = sb.sync(&["--only", "flac"], &["--dry-run", "--flush", "-v"]);
     assert!(
         out.lines().any(|l| l.starts_with("would copy")),
         "dry run must plan the copies: {out}"

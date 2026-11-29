@@ -112,9 +112,38 @@ struct SyncArgs {
     #[arg(long = "no-delete", num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     no_delete: Option<bool>,
 
+    /// Number of parallel copies. A removable drive is a single write
+    /// lane, so the default is low: use 1 for the most sequential writes,
+    /// or raise it for fast local targets.
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    jobs: usize,
+
+    /// Flush the target's filesystem to stable storage (syncfs) before
+    /// exiting, so the data is on the device rather than in page cache.
+    #[arg(long)]
+    flush: bool,
+
     /// Disable the phase progress display on stderr (enabled by default on
     /// a terminal; also disabled by -v and --dry-run).
     #[arg(long = "no-progress")]
+    no_progress: bool,
+}
+
+/// The `sync`-specific command line values.
+struct SyncOptions {
+    /// Destination root for the copied tree.
+    target: PathBuf,
+    /// Copy exactly one managed format.
+    only: Option<String>,
+    /// Copy the best-quality file of each track.
+    best: bool,
+    /// Keep files the selected view no longer contains (CLI only).
+    cli_no_delete: Option<bool>,
+    /// Number of parallel copies.
+    jobs: usize,
+    /// Flush the target's filesystem to stable storage before exiting.
+    flush: bool,
+    /// Disable the phase progress display.
     no_progress: bool,
 }
 
@@ -124,11 +153,15 @@ fn main() -> ExitCode {
         Command::Link(link) => handle_link(&link.common),
         Command::Sync(sync) => handle_sync(
             &sync.common,
-            &sync.target,
-            sync.only.as_deref(),
-            sync.best,
-            sync.no_delete,
-            sync.no_progress,
+            SyncOptions {
+                target: sync.target,
+                only: sync.only,
+                best: sync.best,
+                cli_no_delete: sync.no_delete,
+                jobs: sync.jobs,
+                flush: sync.flush,
+                no_progress: sync.no_progress,
+            },
         ),
     }
 }
@@ -469,14 +502,22 @@ fn handle_link(common: &CommonArgs) -> ExitCode {
     execute(Ok(stats))
 }
 
-fn handle_sync(
-    common: &CommonArgs,
-    target: &Path,
-    only: Option<&str>,
-    best: bool,
-    cli_no_delete: Option<bool>,
-    no_progress: bool,
-) -> ExitCode {
+fn handle_sync(common: &CommonArgs, opts: SyncOptions) -> ExitCode {
+    let SyncOptions {
+        target,
+        only,
+        best,
+        cli_no_delete,
+        jobs,
+        flush,
+        no_progress,
+    } = opts;
+
+    if jobs == 0 {
+        eprintln!("musman: --jobs must be at least 1");
+        return ExitCode::from(2);
+    }
+
     let source = match resolve_source(&common.source) {
         Ok(source) => source,
         Err(err) => {
@@ -533,7 +574,7 @@ fn handle_sync(
         &config.source,
         &config.formats_root,
         &config.max_qual_root,
-        target.to_path_buf(),
+        target,
     ) {
         Ok(target) => target,
         Err(err) => {
@@ -545,7 +586,7 @@ fn handle_sync(
     let cli_selection = if best {
         Some(SyncSelection::Best)
     } else {
-        only.map(|ext| SyncSelection::Format(ext.to_string()))
+        only.map(SyncSelection::Format)
     };
 
     let saved_sync = if common.no_config {
@@ -688,7 +729,15 @@ fn handle_sync(
         None => return ExitCode::from(2),
     };
 
-    let stats = match musman::run_sync(&sync_config, &target, &selection, no_delete, &progress) {
+    let stats = match musman::run_sync(
+        &sync_config,
+        &target,
+        &selection,
+        no_delete,
+        jobs,
+        flush,
+        &progress,
+    ) {
         Ok(stats) => stats,
         Err(err) => {
             eprintln!("musman: {err:#}");

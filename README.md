@@ -183,6 +183,11 @@ sync options:
       --best              sync the best-quality file per track
       --no-delete[=BOOL]  keep files that are no longer selected (no mirroring)
                           [bare flag = true; use --no-delete=false to force mirroring]
+      --jobs <N>          number of parallel copies [default: 2; a removable
+                          drive is one write lane, so 1 keeps writes sequential]
+      --flush             flush the target's filesystem to stable storage
+                          (syncfs) before exiting, so the data is on the
+                          device rather than in page cache
       --no-progress       disable the phase progress display on stderr
 ```
 
@@ -289,16 +294,32 @@ slow mount:
   and re-created under the same name (new inode) is detected and its
   links re-pointed.
 
+The copy path is tuned for slow single-lane targets such as cheap USB
+flash:
+
+- Each copy streams in 1 MiB chunks into a temp file that is
+  pre-allocated to the source size first: on FAT/exFAT that reserves the
+  file's whole cluster chain in one metadata update instead of one per
+  allocation, and keeps the file contiguous on a fresh device.
+- Copies run in destination order on a bounded pool of `--jobs` threads
+  (default 2). One drive is one write lane, so many parallel streams
+  interleave its writes into random, fragmenting requests; 1 keeps the
+  stream fully sequential, and higher values suit fast local targets.
+  The scan and link phases stay fully parallel.
+- `--flush` ends the run with a `syncfs` of the target's filesystem, so
+  the data is on the device rather than waiting in the page cache —
+  what makes a yanked stick safe.
+
 ## Tests
 
 ```sh
 cargo test
 ```
 
-- 46 unit tests for the walker, scanner, linker, copier, name parsing,
+- 47 unit tests for the walker, scanner, linker, copier, name parsing,
   tree reconciliation, the `.musman.toml` config store, and the progress
   reporter.
-- 53 end-to-end tests (`tests/integration.rs`) that run the compiled
+- 57 end-to-end tests (`tests/integration.rs`) that run the compiled
   binary against real trees shaped like real libraries
   (`artist/album/song.ext`, albums of 1–15 songs) and assert exact file
   sets, directory structure, hard-link inode identity, exit codes and

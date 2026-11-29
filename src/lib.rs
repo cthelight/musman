@@ -40,6 +40,8 @@ pub use store::{
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
+use std::os::unix::prelude::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -267,12 +269,21 @@ pub enum SyncSelection {
 /// `no_delete` is set — removes everything the selected view does not want,
 /// so the destination becomes an exact mirror of it.
 ///
+/// Copies run on a bounded pool of `jobs` threads: a removable drive is a
+/// single write lane, and many parallel streams interleave its writes into
+/// random, fragmenting requests. The scan and link phases stay fully
+/// parallel. When `flush` is set, the target's filesystem is pushed to
+/// stable storage (syncfs) before returning, so the data is on the device
+/// rather than in the page cache.
+///
 /// Each phase is reported through `progress` (a no-op when it is disabled).
 pub fn run_sync(
     cfg: &Config,
     target: &Path,
     selection: &SyncSelection,
     no_delete: bool,
+    jobs: usize,
+    flush: bool,
     progress: &Progress,
 ) -> Result<Stats> {
     let mut stats = Stats::default();
@@ -334,6 +345,10 @@ pub fn run_sync(
             }
         }
     }
+    // Copy in destination order: consecutive files land in the same
+    // directory, so the device sees local directory entries and contiguous
+    // allocations instead of an interleaved scatter.
+    pairs.sort_unstable_by(|a, b| a.1.cmp(&b.1));
 
     // 3. Create the destination root (never in a dry run). Parent
     //    directories of individual copies are created on demand.
@@ -354,21 +369,46 @@ pub fn run_sync(
     // count is still held, so the displayed count can only ever move
     // forward and never flaps backwards.
     let files_counted = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-    let copy_results: Vec<Result<copy::CopyAction>> = pairs
-        .par_iter()
-        .map(|(src, dest, size, mtime)| {
-            let result = copy::ensure_copied(src, dest, *size, *mtime, cfg.dry_run, cfg.verbose);
-            // A failed file still counts as processed, so advance the bar
-            // either way.
-            if let Some(bar) = &copy_bar {
-                bar.inc(*size);
-                let mut done = files_counted.lock().unwrap();
-                *done += 1;
-                bar.set_message(format!("{done}/{total_files} files"));
+    // A dedicated pool of `jobs` threads, not the global one: the scan and
+    // link phases keep full parallelism, while the copy phase is bounded to
+    // the target device's write lane. Workers claim work through a shared
+    // counter, so uneven file sizes load-balance across the workers.
+    let next_pair = std::sync::atomic::AtomicUsize::new(0);
+    let copy_results: Vec<Result<copy::CopyAction>> = {
+        let mut results = Vec::with_capacity(pairs.len());
+        std::thread::scope(|s| {
+            let mut workers = Vec::with_capacity(jobs);
+            for _ in 0..jobs {
+                workers.push(s.spawn(|| {
+                    let mut done_here = Vec::new();
+                    loop {
+                        let i = next_pair.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= pairs.len() {
+                            break;
+                        }
+                        let (src, dest, size, mtime) =
+                            (&pairs[i].0, &pairs[i].1, pairs[i].2, pairs[i].3);
+                        let result =
+                            copy::ensure_copied(src, dest, size, mtime, cfg.dry_run, cfg.verbose);
+                        // A failed file still counts as processed, so
+                        // advance the bar either way.
+                        if let Some(bar) = &copy_bar {
+                            bar.inc(size);
+                            let mut done = files_counted.lock().unwrap();
+                            *done += 1;
+                            bar.set_message(format!("{done}/{total_files} files"));
+                        }
+                        done_here.push(result);
+                    }
+                    done_here
+                }));
             }
-            result
-        })
-        .collect();
+            for worker in workers {
+                results.extend(worker.join().expect("copy worker panicked"));
+            }
+        });
+        results
+    };
     for result in copy_results {
         match result {
             Ok(copy::CopyAction::UpToDate) => stats.files_up_to_date += 1,
@@ -415,7 +455,35 @@ pub fn run_sync(
         }
     }
 
+    // 6. Optional final flush: push the target's whole filesystem to
+    //    stable storage, so the data is on the device rather than waiting
+    //    in the page cache for a kernel- or controller-managed writeback.
+    //    A yanked removable drive is exactly where that matters.
+    if flush && !cfg.dry_run {
+        let flush_bar = progress.phase("flushing target");
+        flush_target(target)
+            .with_context(|| format!("flush target filesystem {}", target.display()))?;
+        if let Some(bar) = flush_bar {
+            bar.finish_with_message("flushed");
+        }
+    }
+
     Ok(stats)
+}
+
+/// Push `target`'s entire filesystem to stable storage.
+///
+/// `syncfs` on a fd of the target directory flushes the page cache and
+/// filesystem metadata of the whole filesystem it lives on — everything
+/// this run wrote, not just the last file.
+fn flush_target(target: &Path) -> io::Result<()> {
+    let dir = fs::File::open(target)?;
+    let rc = unsafe { libc::syncfs(dir.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Resolve the sync destination and refuse layouts that could write into
